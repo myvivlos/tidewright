@@ -1,134 +1,145 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+import { decideEnemyTurn } from './ai.js';
+import { createAudio } from './audio.js';
+import { stageFromUrl } from './devhook.js';
+import { createInput } from './input.js';
+import { createRenderer } from './render.js';
+import { createState, endTurn, getActiveUnit, moveUnit, useAbility } from './state.js';
 
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
+const statusEl = document.getElementById('status');
 const renderer = createRenderer(canvas);
+const audio = createAudio();
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function announce(msg) {
+  if (statusEl) statusEl.textContent = msg;
+}
+
+function playOutcomeAudio(audioSys, abilityId, outcome, state) {
+  if (state.screen === 'win') { audioSys.play('win'); return; }
+  if (state.screen === 'lose') { audioSys.play('lose'); return; }
+  if (outcome === 'drown') audioSys.play('drown');
+  else if (outcome === 'stun') audioSys.play('stun');
+  else if (outcome === 'miss') audioSys.play('miss');
+  else if (abilityId === 'hook' || abilityId === 'shove' || abilityId === 'flare' || abilityId === 'guard') {
+    audioSys.play(abilityId);
+  } else {
+    audioSys.play('hit');
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
+if (params.has('scene') || params.has('shot')) {
+  const staged = stageFromUrl(params);
   let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+  function paintShot() {
+    renderer.draw(staged, audio.isMuted(), 0);
     painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
+    if (painted < 2) requestAnimationFrame(paintShot);
     else window.__shotReady = true;
   }
-  requestAnimationFrame(paint);
-}
+  requestAnimationFrame(paintShot);
+} else {
+  const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+  let seed = Number.isInteger(seedParam) && seedParam !== 0 ? seedParam : 7;
+  let state = createState(seed);
+  state.screen = 'title';
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+  let aiDelay = 0;
+  let aiPlan = null;
+  let lastRound = state.round;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
+  function startOrRestart(kind) {
+    if (kind === 'restart') {
+      seed = ((seed * 1664525 + 1013904223) >>> 0) % 99991 + 1;
+      state = createState(seed);
     } else {
-      accumulator = 0;
+      state.screen = 'play';
     }
-    renderer.draw(world.state, screen, best);
+    aiDelay = 0;
+    aiPlan = null;
+    lastRound = state.round;
+    announce('TIDEWRIGHT skirmish started.');
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
+  createInput(canvas, {
+    getState: () => state,
+    onStartOrRestart: startOrRestart,
+    onSelect: () => audio.play('step'),
+    onMove: (splash) => {
+      audio.play(splash ? 'splash' : 'step');
+      announce('Unit moved.');
+    },
+    onAbility: (abilityId, outcome, s) => {
+      playOutcomeAudio(audio, abilityId, outcome, s);
+      if (s.round > lastRound) {
+        if ((s.round - 1) % 3 === 0) audio.play('tide');
+        lastRound = s.round;
+      }
+      announce(s.log[0] ?? 'Action resolved.');
+    },
+    onEndTurn: (s) => {
+      if (s.round > lastRound) {
+        if ((s.round - 1) % 3 === 0) audio.play('tide');
+        lastRound = s.round;
+      }
+      announce('Turn ended.');
+    },
+    onInvalid: (reason) => {
+      audio.play('miss');
+      announce(reason);
+    },
+    onToggleMute: () => audio.toggleMute(),
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  let prevTime = performance.now();
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dt = Math.min(0.1, (now - prevTime) / 1000);
+    prevTime = now;
+
+    // Smooth visual interpolation and floating FX decay
+    for (const u of state.units) {
+      const k = Math.min(1, dt * 11);
+      u.renderX += (u.x - u.renderX) * k;
+      u.renderY += (u.y - u.renderY) * k;
+    }
+    for (let i = state.fx.length - 1; i >= 0; i -= 1) {
+      state.fx[i].ttl -= dt;
+      if (state.fx[i].ttl <= 0) state.fx.splice(i, 1);
+    }
+
+    if (state.screen === 'play') {
+      const active = getActiveUnit(state);
+      if (active && active.team === 'enemy') {
+        aiDelay += dt;
+        if (!aiPlan && aiDelay >= 0.35) {
+          aiPlan = decideEnemyTurn(state, active);
+          if (aiPlan.moveTo && (aiPlan.moveTo.x !== active.x || aiPlan.moveTo.y !== active.y)) {
+            const mv = moveUnit(state, active.id, aiPlan.moveTo.x, aiPlan.moveTo.y);
+            if (mv.ok) audio.play(mv.splash ? 'splash' : 'step');
+          }
+        } else if (aiPlan && aiDelay >= 0.68) {
+          if (aiPlan.abilityId && aiPlan.target) {
+            const res = useAbility(state, active.id, aiPlan.abilityId, aiPlan.target.x, aiPlan.target.y);
+            if (res.ok) playOutcomeAudio(audio, aiPlan.abilityId, res.outcome, state);
+          }
+          if (state.screen === 'play') endTurn(state);
+          if (state.round > lastRound) {
+            if ((state.round - 1) % 3 === 0) audio.play('tide');
+            lastRound = state.round;
+          }
+          aiDelay = 0;
+          aiPlan = null;
+        }
+      } else {
+        aiDelay = 0;
+        aiPlan = null;
+      }
+    }
+
+    renderer.draw(state, audio.isMuted(), now / 1000);
+  }
+
+  announce('TIDEWRIGHT. Press Enter or click to start.');
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
